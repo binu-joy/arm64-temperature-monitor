@@ -1,0 +1,92 @@
+name: Verify on native runners
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit tests (${{ matrix.runner }})
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -v tests
+
+  x86-image:
+    name: x86-64 image is refused
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the original image for linux/amd64
+        run: docker build --platform linux/amd64 -t monitor:amd64 .
+      - name: Inspect the image metadata
+        run: docker image inspect monitor:amd64 --format '{{.Os}}/{{.Architecture}}' | tee image.txt
+      - name: Run with the Arm64 guard (must fail with exit code 2)
+        run: |
+          set +e
+          docker run --rm monitor:amd64 > guard.txt 2>&1
+          code=$?
+          set -e
+          cat guard.txt
+          test "$code" -eq 2
+          grep -qx "Guard: expected Arm64 Linux, found Linux/x86_64 (64-bit Python)." guard.txt
+      - name: Publish the evidence
+        run: |
+          {
+            echo "### x86-64 image on an x86-64 runner"
+            echo '```'
+            echo "Host: $(uname -m)"
+            echo "Image: $(cat image.txt)"
+            echo "Exit code: 2"
+            cat guard.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  arm64-image:
+    name: Arm64 image runs natively
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm the host is native Arm64
+        run: |
+          uname -m | tee host.txt
+          docker info --format '{{.Architecture}}' | tee docker-host.txt
+          test "$(cat host.txt)" = aarch64
+      - name: Build for linux/arm64
+        run: docker build --platform linux/arm64 -t monitor:arm64 .
+      - name: Inspect the image metadata
+        run: |
+          docker image inspect monitor:arm64 --format '{{.Os}}/{{.Architecture}}' | tee image.txt
+          test "$(cat image.txt)" = linux/arm64
+      - name: Run with the Arm64 guard (default 28 C threshold)
+        run: |
+          docker run --rm monitor:arm64 | tee run-28.txt
+          grep -qx "Runtime: Linux/aarch64 (64-bit Python)" run-28.txt
+          grep -qx "Readings: 5 | Alerts: 2 | Threshold: 28 C" run-28.txt
+      - name: Boundary test (a reading exactly at 26 C must alert)
+        run: |
+          docker run --rm monitor:arm64 --require-arm64 --threshold 26 samples/telemetry.csv | tee run-26.txt
+          grep -qx "ALERT at 10s: 26.0 C" run-26.txt
+          grep -qx "Readings: 5 | Alerts: 3 | Threshold: 26 C" run-26.txt
+      - name: Publish the evidence
+        run: |
+          {
+            echo "### Arm64 image on a native Arm64 runner"
+            echo '```'
+            echo "Host: $(cat host.txt) (Docker reports $(cat docker-host.txt))"
+            echo "Image: $(cat image.txt)"
+            echo
+            echo '$ docker run --rm monitor:arm64'
+            cat run-28.txt
+            echo
+            echo '$ docker run --rm monitor:arm64 --require-arm64 --threshold 26 samples/telemetry.csv'
+            cat run-26.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

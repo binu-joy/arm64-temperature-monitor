@@ -1,0 +1,6 @@
+.git
+.github
+learning-path
+tests
+__pycache__
+*.md
